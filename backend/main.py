@@ -1,8 +1,9 @@
+import datetime
+import json
 import logging
 import os
-import json
-import datetime
 import sys
+import threading
 
 from fastapi import FastAPI      # type: ignore
 from fastapi.middleware.cors import CORSMiddleware  # type: ignore
@@ -36,10 +37,25 @@ ALLOWED_ORIGINS = [o.strip() for o in _raw_origins.split(',') if o.strip()]
 
 
 # ── Job do agendador ─────────────────────────────────────────────────────────
+def _load_cached_articles() -> list[dict]:
+    if not os.path.exists(CACHE_FILE):
+        return []
+    try:
+        with open(CACHE_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
 def run_scraper_job():
     log.info("Iniciando job de scraping...")
     try:
-        new_data = fetch_and_process_news()
+        existing = _load_cached_articles()
+        new_data = fetch_and_process_news(existing_articles=existing)
+        if not new_data and existing:
+            log.warning("Coleta retornou vazio; mantendo cache existente.")
+            return
         with open(CACHE_FILE, 'w', encoding='utf-8') as f:
             json.dump(new_data, f, ensure_ascii=False, indent=2)
         log.info(f"Job finalizado. {len(new_data)} artigos salvos em cache.")
@@ -47,12 +63,19 @@ def run_scraper_job():
         log.error(f"Erro no job de scraping: {e}", exc_info=True)
 
 
+def _cache_is_stale(max_age_minutes: int = 15) -> bool:
+    if not os.path.exists(CACHE_FILE):
+        return True
+    age_seconds = datetime.datetime.now().timestamp() - os.path.getmtime(CACHE_FILE)
+    return (age_seconds / 60) >= max_age_minutes
+
+
 # ── Lifespan ─────────────────────────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    if not os.path.exists(CACHE_FILE):
-        log.info("Cache não encontrado — executando scraping inicial...")
-        run_scraper_job()
+    if _cache_is_stale():
+        log.info("Cache ausente ou desatualizado — iniciando scraping em background...")
+        threading.Thread(target=run_scraper_job, daemon=True).start()
 
     scheduler = BackgroundScheduler()
     scheduler.add_job(run_scraper_job, 'interval', minutes=15)
@@ -110,4 +133,5 @@ app.mount('/', StaticFiles(directory=FRONTEND_DIR, html=True), name='frontend')
 
 
 if __name__ == '__main__':
-    uvicorn.run('main:app', host='0.0.0.0', port=8000, reload=True)
+    target = 'backend.main:app' if os.path.isdir('backend') else 'main:app'
+    uvicorn.run(target, host='0.0.0.0', port=8000, reload=True)

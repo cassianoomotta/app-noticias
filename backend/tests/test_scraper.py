@@ -14,6 +14,8 @@ from scraper import (
     title_hash,
     parse_published_to_iso,
     get_category_and_tags,
+    _TranslationSession,
+    fetch_and_process_news,
 )
 
 
@@ -116,3 +118,84 @@ class TestGetCategoryAndTags:
     def test_mundo_tag_always_present(self):
         _, tags = get_category_and_tags("qualquer texto", False)
         assert "mundo" in tags
+
+    def test_english_fallback_category(self):
+        category, tags = get_category_and_tags("Iran and United States talks on war", False)
+        assert category == "Guerras"
+        assert "guerra" in tags
+
+
+# ── _TranslationSession & cache reuse ─────────────────────────────────────────
+class TestTranslationAndCache:
+    def test_circuit_breaker_trips_once_per_run(self, monkeypatch):
+        import scraper
+
+        calls = {"google": 0, "mymemory": 0}
+
+        class FakeGoogle:
+            def __init__(self, **kwargs):
+                pass
+            def translate(self, text):
+                calls["google"] += 1
+                raise RuntimeError("TooManyRequests")
+
+        def fake_mymemory_get(*args, **kwargs):
+            calls["mymemory"] += 1
+            raise RuntimeError("Limit exceeded")
+
+        monkeypatch.setattr(scraper, "GoogleTranslator", FakeGoogle)
+        monkeypatch.setattr(scraper.httpx, "get", fake_mymemory_get)
+
+        session = _TranslationSession()
+        out = session.translate_many(["First title", "Second title", "Third title"])
+
+        assert out == ["First title", "Second title", "Third title"]
+        assert calls["google"] == 1
+        assert calls["mymemory"] >= 1
+        assert session.mymemory_blocked is True
+
+    def test_reuses_existing_articles_and_skips_pt_translation(self, monkeypatch):
+        import scraper
+
+        rss_en = (
+            b"<rss><channel><item>"
+            b"<title>Israel and Gaza ceasefire talks</title>"
+            b"<description>Diplomatic meeting in Doha</description>"
+            b"<link>https://example.com/cached-article</link>"
+            b"<pubDate>Wed, 02 Dec 2026 12:00:00 +0000</pubDate>"
+            b"</item></channel></rss>"
+        )
+        rss_pt = (
+            b"<rss><channel><item>"
+            b"<title>Brasil anuncia acordo</title>"
+            b"<description>Acordo internacional em Bras\xc3\xadlia</description>"
+            b"<link>https://example.com/pt-article</link>"
+            b"<pubDate>Wed, 02 Dec 2026 12:00:00 +0000</pubDate>"
+            b"</item></channel></rss>"
+        )
+
+        monkeypatch.setattr(
+            scraper,
+            "fetch_all_feeds",
+            lambda: {"BBC World": rss_en, "G1 (Brasil)": rss_pt},
+        )
+        monkeypatch.setattr(scraper, "fetch_og_image", lambda url: "")
+
+        def fail_if_called(*args, **kwargs):
+            raise AssertionError("Não deveria chamar tradutor para cache ou fonte PT")
+
+        monkeypatch.setattr(_TranslationSession, "translate_many", fail_if_called)
+
+        existing = [{
+            "link": "https://example.com/cached-article",
+            "title": "Israel e Gaza retomam conversas de cessar-fogo",
+            "summary": "Encontro diplomático em Doha",
+            "image_url": "https://example.com/img.jpg",
+        }]
+
+        res = fetch_and_process_news(existing_articles=existing)
+        by_link = {item["link"]: item for item in res}
+
+        assert by_link["https://example.com/cached-article"]["title"] == "Israel e Gaza retomam conversas de cessar-fogo"
+        assert by_link["https://example.com/cached-article"]["image_url"] == "https://example.com/img.jpg"
+        assert by_link["https://example.com/pt-article"]["category"] == "Brasil"

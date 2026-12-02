@@ -128,66 +128,104 @@ function setCurrentDate() {
 }
 
 /* ─── Fetch ─── */
+const IS_GITHUB_PAGES = window.location.hostname.endsWith('github.io');
+
 async function loadNews() {
     if (window.location.protocol === 'file:') {
         await loadFromCache();
         return;
     }
-    try {
-        const res = await fetch(API_URL);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        allNews = await res.json();
-        if (!allNews || allNews.length === 0) throw new Error('empty');
-        loadSuccess(false);
-    } catch (err) {
-        console.error('API indisponível, tentando cache:', err);
-        await loadFromCache();
-    }
-}
 
-async function loadFromCache() {
-    if (typeof CACHED_NEWS !== 'undefined' && CACHED_NEWS && CACHED_NEWS.length > 0) {
-        allNews = CACHED_NEWS;
-        loadSuccess(true);
+    if (IS_GITHUB_PAGES) {
+        await loadFromCache();
         return;
     }
 
     try {
-        const res = await fetch('./news_cache.json');
-        if (res.ok) {
-            allNews = await res.json();
-            loadSuccess(true);
-            return;
-        }
-    } catch { }
+        const res = await fetch(API_URL, { cache: 'no-store' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        allNews = await res.json();
+        if (!allNews || allNews.length === 0) throw new Error('empty');
+        loadSuccess({ fromStatic: false });
+    } catch (err) {
+        console.warn('API indisponível, carregando cache estático:', err);
+        await loadFromCache();
+    }
+}
+
+async function fetchStaticMeta() {
+    try {
+        const res = await fetch(`./meta.json?t=${Date.now()}`, { cache: 'no-store' });
+        if (!res.ok) return null;
+        const meta = await res.json();
+        return meta && meta.generated_at ? meta.generated_at : null;
+    } catch {
+        return null;
+    }
+}
+
+async function loadFromCache() {
+    if (window.location.protocol !== 'file:') {
+        try {
+            const [res, generatedAt] = await Promise.all([
+                fetch(`./news_cache.json?t=${Date.now()}`, { cache: 'no-store' }),
+                fetchStaticMeta()
+            ]);
+            if (res.ok) {
+                const data = await res.json();
+                if (Array.isArray(data) && data.length > 0) {
+                    allNews = data;
+                    loadSuccess({ fromStatic: true, generatedAt });
+                    return;
+                }
+            }
+        } catch { }
+    }
+
+    if (typeof CACHED_NEWS !== 'undefined' && CACHED_NEWS && CACHED_NEWS.length > 0) {
+        allNews = CACHED_NEWS;
+        loadSuccess({ fromStatic: true, generatedAt: null });
+        return;
+    }
 
     try {
-        const res2 = await fetch('../backend/news_cache.json');
+        const res2 = await fetch('../backend/news_cache.json', { cache: 'no-store' });
         if (res2.ok) {
             allNews = await res2.json();
-            loadSuccess(true);
+            loadSuccess({ fromStatic: true, generatedAt: null });
             return;
         }
     } catch { }
 
     // Último fallback: sem dados
     allNews = SAMPLE_NEWS;
-    loadSuccess(true);
-    showToast('Servidor offline. Exibindo dados locais.', 'error');
+    loadSuccess({ fromStatic: true, generatedAt: null });
+    showToast('Sem dados disponíveis no momento.', 'error');
 }
 
 const SAMPLE_NEWS = [
-    { title: "Carregando notícias...", summary: "Execute o servidor Python para carregar as notícias em tempo real.", category: "mundo", published: new Date().toISOString(), link: "#", image_url: "" },
-    { title: "Servidor offline", summary: "Execute 'python main.py' na pasta backend para iniciar.", category: "brasil", published: new Date().toISOString(), link: "#", image_url: "" }
+    { title: "Carregando notícias...", summary: "Execute o servidor Python ou aguarde a atualização automática.", category: "mundo", published: new Date().toISOString(), link: "#", image_url: "" },
+    { title: "Cache ainda não gerado", summary: "Aguarde a próxima execução automática ou execute 'python backend/build_static.py'.", category: "brasil", published: new Date().toISOString(), link: "#", image_url: "" }
 ];
 
-function loadSuccess(fromCache = false) {
+function formatGeneratedAt(isoStr) {
+    const d = parseDate(isoStr);
+    if (!d) return '';
+    const datePart = d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
+    const timePart = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+    return `${datePart} às ${timePart}`;
+}
+
+function loadSuccess({ fromStatic = false, generatedAt = null } = {}) {
     const now = new Date();
     const updateTime = now.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
 
-    if (fromCache) {
+    if (fromStatic && generatedAt) {
+        lastUpdateText.textContent = `Coleta: ${formatGeneratedAt(generatedAt)}`;
+        statusUpdateText.textContent = 'Modo estático (GitHub Pages) — atualização automática via GitHub Actions';
+    } else if (fromStatic) {
         lastUpdateText.textContent = 'Offline (Cache Local)';
-        statusUpdateText.textContent = 'Origem: Arquivo local. Inicie o servidor Python para conteúdo online.';
+        statusUpdateText.textContent = 'Origem: Arquivo local.';
     } else {
         lastUpdateText.textContent = `Atualizado às ${updateTime}`;
         statusUpdateText.textContent = 'Status: Conectado e atualizando em tempo real';

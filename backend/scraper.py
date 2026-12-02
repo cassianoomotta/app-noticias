@@ -1,14 +1,16 @@
 # pyright: reportMissingImports=false
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import httpx          # type: ignore
-import feedparser     # type: ignore
-from deep_translator import GoogleTranslator  # type: ignore
-from bs4 import BeautifulSoup  # type: ignore
-import time
 import hashlib
 import logging
+import threading
+import time
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone, timedelta
+
+import httpx          # type: ignore
+import feedparser     # type: ignore
+from deep_translator import GoogleTranslator, MyMemoryTranslator  # type: ignore
+from bs4 import BeautifulSoup  # type: ignore
 
 # ── Logging estruturado ──────────────────────────────────────────────────────
 logging.basicConfig(
@@ -22,7 +24,8 @@ log = logging.getLogger('radar_global.scraper')
 # ── Fontes RSS ───────────────────────────────────────────────────────────────
 RSS_FEEDS = {
     "BBC World":               "http://feeds.bbci.co.uk/news/world/rss.xml",
-    "Reuters":                 "http://feeds.reuters.com/reuters/topNews",
+    "The Guardian":            "https://www.theguardian.com/world/rss",
+    "France 24":               "https://www.france24.com/en/rss",
     "Al Jazeera":              "https://www.aljazeera.com/xml/rss/all.xml",
     "CNN":                     "http://rss.cnn.com/rss/edition.rss",
     "DW (Germany)":            "https://rss.dw.com/rdf/rss-en-all",
@@ -31,9 +34,18 @@ RSS_FEEDS = {
     "New York Times":          "https://rss.nytimes.com/services/xml/rss/nyt/World.xml",
     "Fox News":                "http://feeds.foxnews.com/foxnews/world",
     "TASS (Rússia)":           "https://tass.com/rss/v2.xml",
-    "Xinhua (China)":          "http://www.xinhuanet.com/english/rss/world.xml",
+    "SCMP (China)":            "https://www.scmp.com/rss/91/feed",
     "G1 (Brasil)":             "https://g1.globo.com/rss/g1/mundo/",
     "Folha de S.Paulo":        "https://feeds.folha.uol.com.br/mundo/rss091.xml",
+}
+
+PT_SOURCES = {"G1 (Brasil)", "Folha de S.Paulo"}
+
+FALLBACK_IMAGES = {
+    "Guerras": "https://images.unsplash.com/photo-1579548122080-c35fd6820ecb?auto=format&fit=crop&w=800&q=80",
+    "Brasil": "https://images.unsplash.com/photo-1483729558449-99ef09a8c325?auto=format&fit=crop&w=800&q=80",
+    "ChinaRussia": "https://images.unsplash.com/photo-1541888081622-4a00cb9dc49b?auto=format&fit=crop&w=800&q=80",
+    "default": "https://images.unsplash.com/photo-1521295121783-8a321d551ad2?auto=format&fit=crop&w=800&q=80",
 }
 
 KEYWORDS = [
@@ -77,7 +89,7 @@ def extract_image_url(entry) -> str:
 def fetch_og_image(url: str) -> str:
     """Acessa a URL da notícia e tenta extrair a imagem do Open Graph (og:image)."""
     try:
-        with httpx.Client(timeout=6, follow_redirects=True, headers={"User-Agent": "RadarGlobal/3.0"}) as client:
+        with httpx.Client(timeout=4, follow_redirects=True, headers={"User-Agent": "RadarGlobal/3.1"}) as client:
             resp = client.get(url)
             if resp.status_code == 200:
                 soup = BeautifulSoup(resp.content, 'html.parser')
@@ -100,8 +112,122 @@ def title_hash(title: str) -> str:
     return hashlib.md5(normalized.encode()).hexdigest()
 
 
-def translate_to_pt(text: str, retries: int = 3) -> str:
-    """Traduz para pt-BR com retry + backoff exponencial."""
+BATCH_SEPARATOR = "\n[[RG_SEP]]\n"
+MAX_BATCH_ITEMS = 8
+MAX_BATCH_CHARS = 3000
+MYMEMORY_URL = "https://api.mymemory.translated.net/get"
+FALLBACK_TIME_BUDGET_SECONDS = 25.0
+
+
+class _TranslationSession:
+    """Controla tradução em lote por execução com circuit breaker rápido."""
+
+    def __init__(self):
+        self.google_blocked = False
+        self.mymemory_blocked = False
+        self._lock = threading.Lock()
+
+    def _translate_google_chunk(self, chunk: list[str]) -> list[str] | None:
+        if self.google_blocked or not chunk:
+            return None
+        try:
+            joined = BATCH_SEPARATOR.join(chunk)
+            translated = GoogleTranslator(source='auto', target='pt').translate(joined)
+            if not translated:
+                return None
+            parts = [p.strip() for p in translated.split("[[RG_SEP]]")]
+            if len(parts) == len(chunk):
+                return parts
+            log.debug("Separador de lote divergiu (%d vs %d); usando fallback.", len(parts), len(chunk))
+            return None
+        except Exception as e:
+            self.google_blocked = True
+            log.warning(f"Google Translate bloqueado nesta rodada ({e}). Ativando fallback.")
+            return None
+
+    def _translate_mymemory(self, text: str) -> str:
+        with self._lock:
+            if self.mymemory_blocked or not text:
+                return text
+        try:
+            resp = httpx.get(
+                MYMEMORY_URL,
+                params={"q": text[:480], "langpair": "en|pt-BR"},
+                timeout=4,
+            )
+            if resp.status_code != 200:
+                raise RuntimeError(f"HTTP {resp.status_code}")
+            data = resp.json()
+            result = (data.get("responseData") or {}).get("translatedText") or ""
+            if not result or "MYMEMORY WARNING" in result.upper():
+                with self._lock:
+                    if not self.mymemory_blocked:
+                        self.mymemory_blocked = True
+                        log.warning("MyMemory atingiu o limite nesta rodada. Mantendo original restante.")
+                return text
+            return result
+        except Exception as e:
+            with self._lock:
+                if not self.mymemory_blocked:
+                    self.mymemory_blocked = True
+                    log.warning(f"MyMemory indisponível nesta rodada ({e}). Mantendo original restante.")
+            return text
+
+    def translate_many(self, texts: list[str]) -> list[str]:
+        if not texts:
+            return []
+
+        results = list(texts)
+        pending_indices = [i for i, t in enumerate(texts) if t and t.strip()]
+        fallback_indices: list[int] = []
+
+        idx = 0
+        while idx < len(pending_indices) and not self.google_blocked:
+            chunk_indices: list[int] = []
+            chunk_texts: list[str] = []
+            char_count = 0
+
+            while idx < len(pending_indices) and len(chunk_texts) < MAX_BATCH_ITEMS:
+                item_idx = pending_indices[idx]
+                item_text = texts[item_idx].replace("[[RG_SEP]]", " ")
+                if chunk_texts and char_count + len(item_text) > MAX_BATCH_CHARS:
+                    break
+                chunk_indices.append(item_idx)
+                chunk_texts.append(item_text)
+                char_count += len(item_text) + len(BATCH_SEPARATOR)
+                idx += 1
+
+            translated_chunk = self._translate_google_chunk(chunk_texts)
+            if translated_chunk:
+                for orig_i, trans_text in zip(chunk_indices, translated_chunk):
+                    results[orig_i] = trans_text
+                time.sleep(0.25)
+            else:
+                fallback_indices.extend(chunk_indices)
+
+        if self.google_blocked and idx < len(pending_indices):
+            fallback_indices.extend(pending_indices[idx:])
+
+        if fallback_indices and not self.mymemory_blocked:
+            started_at = time.monotonic()
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                futures = {}
+                for orig_i in fallback_indices:
+                    if self.mymemory_blocked or (time.monotonic() - started_at) > FALLBACK_TIME_BUDGET_SECONDS:
+                        break
+                    futures[executor.submit(self._translate_mymemory, texts[orig_i])] = orig_i
+                for future in as_completed(futures):
+                    orig_i = futures[future]
+                    try:
+                        results[orig_i] = future.result()
+                    except Exception:
+                        pass
+
+        return results
+
+
+def translate_to_pt(text: str, retries: int = 2) -> str:
+    """Traduz texto unitário para pt-BR com fallback rápido para MyMemory."""
     if not text:
         return ""
     for attempt in range(retries):
@@ -109,10 +235,17 @@ def translate_to_pt(text: str, retries: int = 3) -> str:
             result = GoogleTranslator(source='auto', target='pt').translate(text)
             return result if result is not None else text
         except Exception as e:
-            wait = 2 ** attempt
-            log.warning(f"Erro na tradução (tentativa {attempt + 1}/{retries}): {e}. Aguardando {wait}s...")
-            time.sleep(wait)
-    log.error("Tradução falhou após todas as tentativas. Retornando original.")
+            if attempt + 1 < retries:
+                log.warning(f"Erro na tradução Google (tentativa {attempt + 1}/{retries}): {e}")
+                time.sleep(1)
+            else:
+                log.warning(f"Google Translate indisponível ({e}). Tentando MyMemory...")
+    try:
+        res = MyMemoryTranslator(source='en-GB', target='pt-BR').translate(text[:480])
+        if res and "MYMEMORY WARNING" not in res.upper():
+            return res
+    except Exception as e:
+        log.warning(f"MyMemory falhou: {e}")
     return text
 
 
@@ -134,23 +267,29 @@ def get_category_and_tags(translated_text: str, is_recent: bool):
     if is_recent:
         tags.append("urgente")
 
-    if any(w in text for w in ["israel", "gaza", "palestina", "hamas", "irã", "eua", "estados unidos"]):
+    if any(w in text for w in [
+        "israel", "gaza", "palestina", "palestine", "hamas",
+        "irã", "iran", "eua", "estados unidos", "united states", "u.s."
+    ]):
         category = "Guerras"
         tags.append("guerra")
 
-    if any(w in text for w in ["brasil", "brasília", "lula", "bolsonaro"]):
+    if any(w in text for w in ["brasil", "brazil", "brasília", "lula", "bolsonaro"]):
         category = "Brasil"
         tags.append("brasil")
 
-    if any(w in text for w in ["china", "pequim", "rússia", "moscou", "putin", "xi jinping"]):
+    if any(w in text for w in [
+        "china", "pequim", "beijing", "rússia", "russia",
+        "moscou", "moscow", "putin", "xi jinping"
+    ]):
         if category == "Brasil":
             category = "Brasil, ChinaRussia"
         elif category == "Outros":
             category = "ChinaRussia"
 
-    if any(w in text for w in ["ataque", "morte", "sanção", "crise", "tensão", "ameaça", "conflito"]):
+    if any(w in text for w in ["ataque", "attack", "morte", "sanção", "crise", "crisis", "tensão", "ameaça", "conflito", "war"]):
         tags.append("crise")
-    elif any(w in text for w in ["paz", "acordo", "trégua", "diplomacia", "negociação", "cooperação"]):
+    elif any(w in text for w in ["paz", "peace", "acordo", "deal", "trégua", "diplomacia", "negociação", "cooperação"]):
         tags.append("diplomacia")
 
     return category, list(set(tags))
@@ -161,7 +300,7 @@ def fetch_feed_bytes(source_name: str, url: str) -> tuple[str, bytes | None]:
     """Baixa um feed RSS de forma síncrona (thread-safe, sem asyncio)."""
     try:
         with httpx.Client(timeout=15, follow_redirects=True,
-                          headers={"User-Agent": "RadarGlobal/3.0"}) as client:
+                          headers={"User-Agent": "RadarGlobal/3.1"}) as client:
             resp = client.get(url)
             if resp.status_code == 200:
                 log.info(f"Feed recebido: {source_name}")
@@ -185,95 +324,152 @@ def fetch_all_feeds() -> dict[str, bytes]:
     return results
 
 
+def _is_recent_article(published_iso: str) -> bool:
+    if not published_iso:
+        return False
+    try:
+        pub_dt = datetime.fromisoformat(published_iso)
+        if pub_dt.tzinfo is None:
+            pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - pub_dt) < timedelta(hours=2)
+    except Exception:
+        return False
+
+
+def _fallback_image_for(category: str) -> str:
+    if "Brasil" in category:
+        return FALLBACK_IMAGES["Brasil"]
+    return FALLBACK_IMAGES.get(category, FALLBACK_IMAGES["default"])
+
+
 # ── Entry point principal ─────────────────────────────────────────────────────
-def fetch_and_process_news() -> list[dict]:
-    """Busca feeds em paralelo (threads), filtra, traduz e retorna lista de artigos."""
+def fetch_and_process_news(existing_articles: list[dict] | None = None) -> list[dict]:
+    """Busca feeds em paralelo, reutiliza cache conhecido, traduz em lote e retorna artigos."""
     log.info("Iniciando busca paralela de notícias RSS (threads)...")
 
-    feeds_content = fetch_all_feeds()  # síncrono — sem asyncio.run()
+    existing_by_link = {
+        art.get("link"): art
+        for art in (existing_articles or [])
+        if art.get("link") and art.get("title")
+    }
+
+    feeds_content = fetch_all_feeds()
     log.info(f"Feeds baixados: {len(feeds_content)}/{len(RSS_FEEDS)}")
 
-    processed_news = []
+    candidates: list[dict] = []
     seen_links: set[str] = set()
-    seen_title_hashes: set[str] = set()  # deduplicação por similaridade de título
+    seen_title_hashes: set[str] = set()
 
     for source_name, content in feeds_content.items():
         try:
             feed = feedparser.parse(content)
-
             for entry in feed.entries[:15]:
                 title = entry.get('title', '')
-                summary_html = entry.get('summary', '')
-                summary = clean_html(summary_html)
+                summary = clean_html(entry.get('summary', ''))
                 link = entry.get('link', '')
                 published_raw = entry.get('published', '')
 
-                # Deduplicação por URL
                 if link in seen_links:
                     continue
 
-                # Deduplicação por hash de título (cobre mesma notícia em fontes diferentes)
                 t_hash = title_hash(title)
                 if t_hash in seen_title_hashes:
-                    log.info(f"  [dup-título] {title[:60]}")
                     continue
 
                 if not is_relevant(title, summary):
                     continue
 
-                log.info(f"  -> Relevante: {title[:70]}")
                 seen_links.add(link)
                 seen_title_hashes.add(t_hash)
 
-                translated_title = translate_to_pt(title)
-                translated_summary = translate_to_pt(summary)
-                combined = (translated_title or "") + " " + (translated_summary or "")
-
                 published_iso = parse_published_to_iso(published_raw)
-                is_recent = False
-                if published_iso:
-                    try:
-                        pub_dt = datetime.fromisoformat(published_iso)
-                        if pub_dt.tzinfo is None:
-                            pub_dt = pub_dt.replace(tzinfo=timezone.utc)
-                        is_recent = (datetime.now(timezone.utc) - pub_dt) < timedelta(hours=2)
-                    except Exception:
-                        pass
+                cached = existing_by_link.get(link)
 
-                category, tags = get_category_and_tags(combined, is_recent)
-
-                img_url = extract_image_url(entry)
-                
-                # Fallback 1: Buscar do HTML da página original (og:image)
-                if not img_url and link:
-                    log.info(f"    Sem imagem no RSS, buscando og:image para: {link[:50]}...")
-                    img_url = fetch_og_image(link)
-
-                # Fallback 2: Imagem estática do Unsplash baseada na categoria
-                if not img_url:
-                    if category == "Guerras":
-                        img_url = "https://images.unsplash.com/photo-1579548122080-c35fd6820ecb?auto=format&fit=crop&w=800&q=80"
-                    elif category == "Brasil":
-                        img_url = "https://images.unsplash.com/photo-1483729558449-99ef09a8c325?auto=format&fit=crop&w=800&q=80"
-                    elif category == "ChinaRussia":
-                        img_url = "https://images.unsplash.com/photo-1541888081622-4a00cb9dc49b?auto=format&fit=crop&w=800&q=80"
-                    else:  # Mundo
-                        img_url = "https://images.unsplash.com/photo-1521295121783-8a321d551ad2?auto=format&fit=crop&w=800&q=80"
-
-                processed_news.append({
+                candidates.append({
                     "id": link,
-                    "title": translated_title,
-                    "summary": translated_summary,
                     "source": source_name,
-                    "published": published_iso,
-                    "tags": tags,
-                    "category": category,
                     "link": link,
-                    "image_url": img_url,
+                    "published": published_iso,
+                    "is_recent": _is_recent_article(published_iso),
+                    "raw_title": title,
+                    "raw_summary": summary,
+                    "cached": cached,
+                    "rss_image": extract_image_url(entry),
                 })
-
         except Exception as e:
             log.error(f"Erro ao processar feed {source_name}: {e}")
+
+    # 1. Traduz apenas artigos novos que não estão em português nem em cache
+    to_translate_indices: list[int] = []
+    texts_to_translate: list[str] = []
+
+    for i, item in enumerate(candidates):
+        if item["cached"] or item["source"] in PT_SOURCES:
+            continue
+        to_translate_indices.append(i)
+        texts_to_translate.append(item["raw_title"])
+        texts_to_translate.append(item["raw_summary"])
+
+    translated_map: dict[int, tuple[str, str]] = {}
+    if texts_to_translate:
+        log.info(f"Traduzindo {len(to_translate_indices)} novos artigos em lote...")
+        translated_flat = _TranslationSession().translate_many(texts_to_translate)
+        for pos, cand_idx in enumerate(to_translate_indices):
+            translated_map[cand_idx] = (translated_flat[pos * 2], translated_flat[pos * 2 + 1])
+
+    # 2. Busca og:image em paralelo apenas para artigos novos sem imagem no RSS
+    og_targets: dict[int, str] = {}
+    for i, item in enumerate(candidates):
+        if item["cached"] and item["cached"].get("image_url"):
+            continue
+        if not item["rss_image"] and item["link"]:
+            og_targets[i] = item["link"]
+
+    og_images: dict[int, str] = {}
+    if og_targets:
+        log.info(f"Buscando og:image em paralelo para {len(og_targets)} artigos...")
+        with ThreadPoolExecutor(max_workers=10) as executor:
+            futures = {executor.submit(fetch_og_image, url): idx for idx, url in og_targets.items()}
+            for future in as_completed(futures):
+                idx = futures[future]
+                try:
+                    og_images[idx] = future.result() or ""
+                except Exception:
+                    og_images[idx] = ""
+
+    # 3. Monta payload final
+    processed_news: list[dict] = []
+    for i, item in enumerate(candidates):
+        cached = item["cached"]
+        if cached:
+            final_title = cached["title"]
+            final_summary = cached.get("summary", "")
+            img_url = cached.get("image_url") or item["rss_image"] or og_images.get(i, "")
+        elif item["source"] in PT_SOURCES:
+            final_title = item["raw_title"]
+            final_summary = item["raw_summary"]
+            img_url = item["rss_image"] or og_images.get(i, "")
+        else:
+            final_title, final_summary = translated_map.get(i, (item["raw_title"], item["raw_summary"]))
+            img_url = item["rss_image"] or og_images.get(i, "")
+
+        combined = f"{final_title or ''} {final_summary or ''}"
+        category, tags = get_category_and_tags(combined, item["is_recent"])
+
+        if not img_url:
+            img_url = _fallback_image_for(category)
+
+        processed_news.append({
+            "id": item["id"],
+            "title": final_title,
+            "summary": final_summary,
+            "source": item["source"],
+            "published": item["published"],
+            "tags": tags,
+            "category": category,
+            "link": item["link"],
+            "image_url": img_url,
+        })
 
     log.info(f"Busca finalizada. Total de artigos relevantes: {len(processed_news)}")
     return processed_news
