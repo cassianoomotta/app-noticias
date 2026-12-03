@@ -2,8 +2,10 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import logging
+import re
 import threading
 import time
+import unicodedata
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone, timedelta
 
@@ -50,12 +52,69 @@ FALLBACK_IMAGES = {
 
 KEYWORDS = [
     "israel", "gaza", "palestine", "hamas", "idf", "netanyahu",
-    "iran", "tehran", "khamenei",
+    "iran", "iraniano", "iraniana", "iranian", "tehran", "teera", "khamenei", "ormuz", "hormuz",
     "usa", "u.s.", "united states", "washington", "biden", "america",
     "brazil", "brasil", "lula", "bolsonaro", "brasilia",
     "china", "beijing", "xi jinping", "taiwan",
     "russia", "moscow", "putin", "ukraine", "kyiv",
 ]
+IRAN_TERMS = ("iran", "iranian", "iranians", "iraniano", "iraniana", "iranianos", "iranianas",
+              "tehran", "teera", "khamenei", "ormuz", "hormuz", "persian gulf", "golfo persico")
+CONFLICT_TERMS = ("guerra", "war", "ataque", "ataques", "attack", "attacks", "conflito", "conflict",
+                  "bloqueio", "blockade", "sanção", "sanções", "sanctions", "cessar-fogo", "ceasefire",
+                  "trégua", "truce", "peace talks", "negociações", "negotiations", "mísseis", "missiles",
+                  "bombardeio", "bombing", "airstrike", "airstrikes", "military", "militar", "diplomacia")
+BRAZIL_TERMS = ("brasil", "brazil", "brasilia", "lula", "brasileiro", "brasileira", "brasileiros",
+                "brasileiras", "brazilian", "brazilians", "itamaraty")
+IMPACT_TERMS = {
+    "Petróleo e combustíveis": ("petróleo", "oil", "crude", "brent", "diesel", "gasolina", "combustível", "fuel"),
+    "Frete e rotas comerciais": ("frete", "shipping", "petroleiros", "tankers", "rota marítima", "shipping lane"),
+    "Fertilizantes e agro": ("fertilizante", "fertilizantes", "fertilizer", "fertilizers", "ureia", "urea"),
+    "Comércio e sanções": ("comércio", "trade", "exportação", "exportações", "exports", "importação", "imports", "sanções", "sanctions"),
+    "Diplomacia": ("itamaraty", "diplomacia", "diplomacy", "embaixada", "embassy"),
+}
+OBSERVED_TERMS = ("subiu", "subiram", "caiu", "caíram", "foi suspensa", "foram suspensas",
+                  "interrompeu", "já registrou", "rose", "fell", "was suspended", "were suspended")
+POSSIBLE_TERMS = ("pode", "podem", "poderia", "risco", "riscos", "projeção", "may", "could", "might", "risk", "forecast")
+
+
+def normalize_text(text: str) -> str:
+    text = re.sub(r"\birã\b", "iran", unicodedata.normalize("NFC", text), flags=re.IGNORECASE)
+    return "".join(char for char in unicodedata.normalize("NFD", text.casefold())
+                   if not unicodedata.combining(char))
+
+
+def contains_terms(normalized: str, terms) -> bool:
+    return any(re.search(r"(?<!\w)" + re.escape(normalize_text(term)) + r"(?!\w)", normalized) for term in terms)
+
+
+def get_radar_focus(title: str, summary: str) -> tuple[bool, list[dict]]:
+    text = normalize_text(f"{title}\n{summary}")
+    iran_conflict = contains_terms(text, IRAN_TERMS) and contains_terms(text, CONFLICT_TERMS)
+    if not iran_conflict:
+        return False, []
+
+    impacts: dict[str, str] = {}
+    for sentence in re.split(r"[.!?]\s+|\n", text):
+        for topic, terms in IMPACT_TERMS.items():
+            if not contains_terms(sentence, terms):
+                continue
+            if (contains_terms(sentence, BRAZIL_TERMS) and contains_terms(sentence, IRAN_TERMS)
+                    and contains_terms(sentence, CONFLICT_TERMS) and contains_terms(sentence, OBSERVED_TERMS)
+                    and not contains_terms(sentence, POSSIBLE_TERMS)):
+                impacts[topic] = "reported"
+            else:
+                impacts.setdefault(topic, "monitor")
+    return True, [{"topic": topic, "status": status} for topic, status in impacts.items()]
+
+
+def summary_excerpt(text: str) -> str:
+    text = " ".join(text.split())
+    encoded = text.encode("utf-8")
+    if len(encoded) <= 480:
+        return text
+    prefix = encoded[:477].decode("utf-8", errors="ignore")
+    return prefix.rsplit(" ", 1)[0].rstrip(" .,;:") + "…"
 
 
 # ── Utilitários ──────────────────────────────────────────────────────────────
@@ -102,8 +161,7 @@ def fetch_og_image(url: str) -> str:
 
 
 def is_relevant(title: str, summary: str) -> bool:
-    text = f"{title} {summary}".lower()
-    return any(kw in text for kw in KEYWORDS)
+    return contains_terms(normalize_text(f"{title} {summary}"), (*KEYWORDS, *IRAN_TERMS))
 
 
 def title_hash(title: str) -> str:
@@ -120,7 +178,7 @@ FALLBACK_TIME_BUDGET_SECONDS = 25.0
 
 
 class _TranslationSession:
-    """Controla tradução em lote por execução com circuit breaker rápido."""
+    """Traduz localmente por campo, com serviços existentes como contingência."""
 
     def __init__(self):
         self.google_blocked = False
@@ -147,19 +205,19 @@ class _TranslationSession:
 
     def _translate_mymemory(self, text: str) -> str:
         with self._lock:
-            if self.mymemory_blocked or not text:
+            if self.mymemory_blocked or not text or len(text.encode("utf-8")) > 500:
                 return text
         try:
             resp = httpx.get(
                 MYMEMORY_URL,
-                params={"q": text[:480], "langpair": "en|pt-BR"},
+                params={"q": text, "langpair": "en|pt-BR"},
                 timeout=4,
             )
             if resp.status_code != 200:
                 raise RuntimeError(f"HTTP {resp.status_code}")
             data = resp.json()
             result = (data.get("responseData") or {}).get("translatedText") or ""
-            if not result or "MYMEMORY WARNING" in result.upper():
+            if data.get("responseStatus") != 200 or not result or "MYMEMORY WARNING" in result.upper():
                 with self._lock:
                     if not self.mymemory_blocked:
                         self.mymemory_blocked = True
@@ -179,6 +237,30 @@ class _TranslationSession:
 
         results = list(texts)
         pending_indices = [i for i, t in enumerate(texts) if t and t.strip()]
+        try:
+            from argostranslate.translate import get_translation_from_codes  # type: ignore
+
+            translator = get_translation_from_codes("en", "pt")
+        except ImportError:
+            translator = None
+        except Exception as exc:
+            log.warning("Modelo local de tradução indisponível: %s", exc)
+            translator = None
+
+        if translator:
+            translated_count = 0
+            for index in pending_indices:
+                try:
+                    translated = translator.translate(texts[index]).strip()
+                    if translated:
+                        results[index] = translated
+                        translated_count += translated != texts[index]
+                except Exception as exc:
+                    log.warning("Modelo local interrompeu a tradução: %s", exc)
+                    break
+            log.info("Tradução local: %s de %s campos traduzidos", translated_count, len(pending_indices))
+            pending_indices = [index for index in pending_indices if results[index] == texts[index]]
+
         fallback_indices: list[int] = []
 
         idx = 0
@@ -260,36 +342,35 @@ def parse_published_to_iso(published_str: str) -> str:
 
 
 def get_category_and_tags(translated_text: str, is_recent: bool):
-    text = translated_text.lower()
+    text = normalize_text(translated_text)
     category = "Outros"
     tags = ["mundo"]
 
     if is_recent:
         tags.append("urgente")
 
-    if any(w in text for w in [
-        "israel", "gaza", "palestina", "palestine", "hamas",
-        "irã", "iran", "eua", "estados unidos", "united states", "u.s."
-    ]):
+    if contains_terms(text, CONFLICT_TERMS) and contains_terms(text, (
+        *IRAN_TERMS, "israel", "gaza", "palestina", "palestine", "hamas", "eua", "estados unidos", "united states", "u.s."
+    )):
         category = "Guerras"
         tags.append("guerra")
 
-    if any(w in text for w in ["brasil", "brazil", "brasília", "lula", "bolsonaro"]):
+    if contains_terms(text, (*BRAZIL_TERMS, "bolsonaro")):
         category = "Brasil"
         tags.append("brasil")
 
-    if any(w in text for w in [
-        "china", "pequim", "beijing", "rússia", "russia",
+    if contains_terms(text, (
+        "china", "pequim", "beijing", "russia",
         "moscou", "moscow", "putin", "xi jinping"
-    ]):
+    )):
         if category == "Brasil":
             category = "Brasil, ChinaRussia"
         elif category == "Outros":
             category = "ChinaRussia"
 
-    if any(w in text for w in ["ataque", "attack", "morte", "sanção", "crise", "crisis", "tensão", "ameaça", "conflito", "war"]):
+    if contains_terms(text, ("ataque", "attack", "morte", "sanção", "crise", "crisis", "tensão", "ameaça", "conflito", "war")):
         tags.append("crise")
-    elif any(w in text for w in ["paz", "peace", "acordo", "deal", "trégua", "diplomacia", "negociação", "cooperação"]):
+    elif contains_terms(text, ("paz", "peace", "acordo", "deal", "trégua", "diplomacia", "negociação", "cooperação")):
         tags.append("diplomacia")
 
     return category, list(set(tags))
@@ -399,23 +480,41 @@ def fetch_and_process_news(existing_articles: list[dict] | None = None) -> list[
         except Exception as e:
             log.error(f"Erro ao processar feed {source_name}: {e}")
 
-    # 1. Traduz apenas artigos novos que não estão em português nem em cache
-    to_translate_indices: list[int] = []
-    texts_to_translate: list[str] = []
-
-    for i, item in enumerate(candidates):
-        if item["cached"] or item["source"] in PT_SOURCES:
+    # 1. Reusa somente traduções prontas. Campos pendentes voltam à fila a cada coleta.
+    translation_queue: list[tuple[dict, str, str]] = []
+    for item in candidates:
+        cached = item["cached"] or {}
+        originals = {"title": item["raw_title"], "summary": summary_excerpt(item["raw_summary"])}
+        item["originals"] = originals
+        item["translated"] = originals.copy()
+        item["translation_pending"] = []
+        if item["source"] in PT_SOURCES:
             continue
-        to_translate_indices.append(i)
-        texts_to_translate.append(item["raw_title"])
-        texts_to_translate.append(item["raw_summary"])
 
-    translated_map: dict[int, tuple[str, str]] = {}
-    if texts_to_translate:
-        log.info(f"Traduzindo {len(to_translate_indices)} novos artigos em lote...")
-        translated_flat = _TranslationSession().translate_many(texts_to_translate)
-        for pos, cand_idx in enumerate(to_translate_indices):
-            translated_map[cand_idx] = (translated_flat[pos * 2], translated_flat[pos * 2 + 1])
+        for field, original in originals.items():
+            if not original.strip():
+                continue
+            cached_text = cached.get(field) or ""
+            previous_original = (cached.get("originals") or {}).get(field)
+            cached_normalized = normalize_text(cached_text).strip()
+            raw_normalized = normalize_text(item[f"raw_{field}"]).strip()
+            cached_is_original = cached_normalized in {normalize_text(original).strip(), raw_normalized}
+            if field == "summary" and len(cached_normalized) >= 60:
+                cached_is_original |= raw_normalized.startswith(cached_normalized.rstrip("… "))
+            if (cached_text and not cached_is_original and field not in cached.get("translation_pending", [])
+                    and (previous_original is None or previous_original == original)):
+                item["translated"][field] = cached_text
+            else:
+                translation_queue.append((item, field, original))
+
+    if translation_queue:
+        log.info("Traduzindo %s títulos e resumos pendentes", len(translation_queue))
+        translated_fields = _TranslationSession().translate_many([original for _, _, original in translation_queue])
+        for (item, field, original), translated in zip(translation_queue, translated_fields):
+            if translated and normalize_text(translated).strip() != normalize_text(original).strip():
+                item["translated"][field] = translated
+            else:
+                item["translation_pending"].append(field)
 
     # 2. Busca og:image em paralelo apenas para artigos novos sem imagem no RSS
     og_targets: dict[int, str] = {}
@@ -441,20 +540,12 @@ def fetch_and_process_news(existing_articles: list[dict] | None = None) -> list[
     processed_news: list[dict] = []
     for i, item in enumerate(candidates):
         cached = item["cached"]
-        if cached:
-            final_title = cached["title"]
-            final_summary = cached.get("summary", "")
-            img_url = cached.get("image_url") or item["rss_image"] or og_images.get(i, "")
-        elif item["source"] in PT_SOURCES:
-            final_title = item["raw_title"]
-            final_summary = item["raw_summary"]
-            img_url = item["rss_image"] or og_images.get(i, "")
-        else:
-            final_title, final_summary = translated_map.get(i, (item["raw_title"], item["raw_summary"]))
-            img_url = item["rss_image"] or og_images.get(i, "")
-
-        combined = f"{final_title or ''} {final_summary or ''}"
+        final_title = item["translated"]["title"]
+        final_summary = item["translated"]["summary"]
+        img_url = (cached or {}).get("image_url") or item["rss_image"] or og_images.get(i, "")
+        combined = f"{item['raw_title']} {item['originals']['summary']} {final_title} {final_summary}"
         category, tags = get_category_and_tags(combined, item["is_recent"])
+        iran_conflict, brazil_impacts = get_radar_focus(item["raw_title"], item["originals"]["summary"])
 
         if not img_url:
             img_url = _fallback_image_for(category)
@@ -469,6 +560,10 @@ def fetch_and_process_news(existing_articles: list[dict] | None = None) -> list[
             "category": category,
             "link": item["link"],
             "image_url": img_url,
+            "iran_conflict": iran_conflict,
+            "brazil_impacts": brazil_impacts,
+            "originals": item["originals"] if item["source"] not in PT_SOURCES else None,
+            "translation_pending": item["translation_pending"],
         })
 
     log.info(f"Busca finalizada. Total de artigos relevantes: {len(processed_news)}")

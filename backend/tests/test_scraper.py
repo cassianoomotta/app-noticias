@@ -36,6 +36,11 @@ class TestCleanHtml:
 
 # ── is_relevant ───────────────────────────────────────────────────────────────
 class TestIsRelevant:
+    def test_reconhece_termos_do_ira_em_portugues(self):
+        assert is_relevant("Irã anuncia nova rodada de negociações", "")
+        assert is_relevant("Tráfego comercial no estreito de Ormuz", "")
+        assert not is_relevant("Australiana terá nova série de TV", "")
+
     def test_keyword_in_title(self):
         assert is_relevant("Gaza conflict escalates", "") is True
 
@@ -85,6 +90,22 @@ class TestParsePublishedToIso:
 
 # ── get_category_and_tags ─────────────────────────────────────────────────────
 class TestGetCategoryAndTags:
+    def test_eua_por_si_so_nao_marca_guerra(self):
+        category, tags = get_category_and_tags("Brasil e EUA discutem merenda escolar", True)
+        assert category == "Brasil"
+        assert "guerra" not in tags
+
+    def test_foco_distingue_efeito_relatado_de_risco(self):
+        from scraper import get_radar_focus
+
+        assert get_radar_focus("Praia no Irã ganha cor vermelha", "Fenômeno geológico.") == (False, [])
+        iran, impacts = get_radar_focus("Guerra do Irã pode encarecer o diesel no Brasil", "")
+        assert iran is True
+        assert impacts == [{"topic": "Petróleo e combustíveis", "status": "monitor"}]
+        iran, impacts = get_radar_focus("Preço do diesel no Brasil subiu após bloqueio no Irã", "")
+        assert iran is True
+        assert impacts == [{"topic": "Petróleo e combustíveis", "status": "reported"}]
+
     def test_guerra_category(self):
         category, tags = get_category_and_tags("israel ataca gaza com mísseis", False)
         assert category == "Guerras"
@@ -127,6 +148,34 @@ class TestGetCategoryAndTags:
 
 # ── _TranslationSession & cache reuse ─────────────────────────────────────────
 class TestTranslationAndCache:
+    def test_recupera_apenas_o_resumo_que_ficou_em_ingles(self, monkeypatch):
+        import scraper
+
+        link = "https://example.com/iran"
+        summary = "Negotiators discussed a ceasefire in Iran."
+        feed = (
+            f"<rss><channel><item><title>Iran negotiations resume</title>"
+            f"<description>{summary}</description><link>{link}</link>"
+            f"</item></channel></rss>"
+        ).encode()
+        monkeypatch.setattr(scraper, "fetch_all_feeds", lambda: {"BBC World": feed})
+        monkeypatch.setattr(scraper, "fetch_og_image", lambda url: "")
+        existing = [{"link": link, "title": "Negociações com o Irã são retomadas", "summary": summary}]
+
+        monkeypatch.setattr(_TranslationSession, "translate_many", lambda self, texts: texts)
+        pending = fetch_and_process_news(existing_articles=existing)[0]
+        assert pending["translation_pending"] == ["summary"]
+
+        def translate_pending(self, texts):
+            assert texts == [summary]
+            return ["Os negociadores discutiram um cessar-fogo no Irã."]
+
+        monkeypatch.setattr(_TranslationSession, "translate_many", translate_pending)
+        translated = fetch_and_process_news(existing_articles=[pending])[0]
+        assert translated["title"] == existing[0]["title"]
+        assert translated["summary"] == "Os negociadores discutiram um cessar-fogo no Irã."
+        assert translated["translation_pending"] == []
+
     def test_circuit_breaker_trips_once_per_run(self, monkeypatch):
         import scraper
 
@@ -199,3 +248,23 @@ class TestTranslationAndCache:
         assert by_link["https://example.com/cached-article"]["title"] == "Israel e Gaza retomam conversas de cessar-fogo"
         assert by_link["https://example.com/cached-article"]["image_url"] == "https://example.com/img.jpg"
         assert by_link["https://example.com/pt-article"]["category"] == "Brasil"
+
+
+def test_build_preserva_horario_da_coleta_quando_reaproveita_cache(monkeypatch, tmp_path):
+    import json
+    from backend import build_static
+
+    cache = tmp_path / "news_cache.json"
+    data_js = tmp_path / "data.js"
+    meta = tmp_path / "meta.json"
+    cache.write_text('[{"title": "Cessar-fogo no Irã", "link": "https://example.com/iran"}]', encoding="utf-8")
+    meta.write_text('{"generated_at": "2026-12-03T12:00:00+00:00"}', encoding="utf-8")
+    monkeypatch.setattr(build_static, "NEWS_CACHE_PATH", cache)
+    monkeypatch.setattr(build_static, "DATA_JS_PATH", data_js)
+    monkeypatch.setattr(build_static, "META_PATH", meta)
+    monkeypatch.setattr(build_static, "fetch_and_process_news", lambda existing_articles: [])
+
+    assert build_static.build_static_files() == 1
+    published = json.loads(meta.read_text(encoding="utf-8"))
+    assert published["generated_at"] == "2026-12-03T12:00:00+00:00"
+    assert published["using_previous_feed"] is True

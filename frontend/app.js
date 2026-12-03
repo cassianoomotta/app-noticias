@@ -11,6 +11,8 @@
 
 const API_URL = '/api/news';
 const REFRESH_INTERVAL_MS = 15 * 60 * 1000;
+const STALE_AFTER_MS = 3 * REFRESH_INTERVAL_MS;
+const MAX_FIELDS_PER_CLICK = 12;
 const INITIAL_CARDS_PER_SECTION = 9;
 const READ_KEY = 'rg_read_links';
 
@@ -35,11 +37,15 @@ let filteredToday = [];
 let filteredWeek = [];
 let shownToday = INITIAL_CARDS_PER_SECTION;
 let shownWeek = INITIAL_CARDS_PER_SECTION;
-let activeFilter = 'all';
+let activeFilter = 'focus';
 let searchQuery = '';
 let nextRefreshAt = null;
 let countdownTimer = null;
 let autoRefreshTimer = null;   // timer do ciclo automático
+let feedMeta = null;
+let inFlightLoad = null;
+let manualRefresh = false;
+const localTranslations = new Map();
 let readLinks = new Set(JSON.parse(localStorage.getItem(READ_KEY) || '[]'));
 
 /* ─── DOM Refs ─── */
@@ -60,6 +66,7 @@ const footerYear = document.getElementById('footer-year');
 const filterBtns = document.querySelectorAll('.filter-btn');
 const refreshNowBtn = document.getElementById('refresh-now-btn');
 const refreshIndicator = document.getElementById('refresh-indicator');
+const radarContext = document.getElementById('radar-context');
 
 /* ─── Init ─── */
 document.addEventListener('DOMContentLoaded', () => {
@@ -73,8 +80,10 @@ document.addEventListener('DOMContentLoaded', () => {
     // Filters
     filterBtns.forEach(btn => {
         btn.addEventListener('click', () => {
-            filterBtns.forEach(b => b.classList.remove('active'));
-            btn.classList.add('active');
+            filterBtns.forEach(b => {
+                b.classList.toggle('active', b === btn);
+                b.setAttribute('aria-pressed', String(b === btn));
+            });
             activeFilter = btn.dataset.filter;
             shownToday = INITIAL_CARDS_PER_SECTION;
             shownWeek = INITIAL_CARDS_PER_SECTION;
@@ -101,22 +110,139 @@ document.addEventListener('DOMContentLoaded', () => {
         renderSection(filteredWeek, weekContainer, shownWeek, weekLoadMoreContainer, 'week', true);
     });
 
-    // Refresh imediato — adianta o ciclo e reinicia o timer de 15min do zero
-    refreshNowBtn.addEventListener('click', async () => {
-        if (refreshNowBtn.disabled) return;
-        refreshNowBtn.disabled = true;
-        refreshNowBtn.classList.add('loading');
-        await loadNews();
-        startAutoRefresh();          // reinicia o timer do zero a partir desse momento
-        refreshNowBtn.disabled = false;
-        refreshNowBtn.classList.remove('loading');
-    });
+    refreshNowBtn.addEventListener('click', refreshNow);
 });
 
 /* ─── Auto-refresh control ─── */
 function startAutoRefresh() {
     if (autoRefreshTimer) clearInterval(autoRefreshTimer);
-    autoRefreshTimer = setInterval(loadNews, REFRESH_INTERVAL_MS);
+    autoRefreshTimer = setInterval(() => {
+        if (!manualRefresh) loadNews();
+    }, REFRESH_INTERVAL_MS);
+}
+
+async function refreshNow() {
+    if (manualRefresh) return;
+    manualRefresh = true;
+    refreshNowBtn.disabled = true;
+    refreshNowBtn.classList.add('loading');
+    refreshIndicator.textContent = 'Verificando novidades…';
+    const previousTime = feedMeta?.generated_at;
+    const previousLinks = new Set(allNews.map(article => article.link));
+    const translatorController = new AbortController();
+    let browserTranslator;
+
+    try {
+        // Download de modelo em navegadores compatíveis exige o clique do visitante.
+        const translatorReady = hasPendingTranslations() ? getBrowserTranslator(translatorController.signal) : null;
+        const loaded = await loadNews();
+        if (hasPendingTranslations()) {
+            refreshIndicator.textContent = 'Traduzindo títulos e resumos pendentes…';
+            browserTranslator = await (translatorReady || getBrowserTranslator(translatorController.signal));
+        } else if (translatorReady) {
+            translatorController.abort();
+            browserTranslator = await translatorReady;
+        }
+        const translated = await translatePendingArticles(browserTranslator);
+        const newCount = allNews.filter(article => !previousLinks.has(article.link)).length;
+        const pending = pendingTranslations().length;
+        const outcome = !loaded ? 'Consulta indisponível agora.' :
+            newCount ? `${newCount} ${newCount === 1 ? 'notícia nova' : 'notícias novas'}.` :
+                feedMeta?.generated_at !== previousTime ? 'Última publicação carregada.' : 'Nenhuma notícia nova publicada.';
+        const translationStatus = [translated ? `${translated} ${translated === 1 ? 'texto traduzido' : 'textos traduzidos'}.` : '',
+            pending ? `${pending} ${pending === 1 ? 'notícia ainda com tradução pendente' : 'notícias ainda com tradução pendente'}.` : ''];
+        refreshIndicator.textContent = [outcome, ...translationStatus].filter(Boolean).join(' ');
+    } catch (error) {
+        console.warn('Falha na verificação manual:', error);
+        refreshIndicator.textContent = 'Verificação indisponível agora. Tente novamente em instantes.';
+    } finally {
+        browserTranslator?.destroy?.();
+        translatorController.abort();
+        manualRefresh = false;
+        refreshNowBtn.disabled = false;
+        refreshNowBtn.classList.remove('loading');
+        startAutoRefresh();
+    }
+}
+
+function hasPendingTranslations() {
+    return pendingTranslations().length > 0;
+}
+
+function pendingTranslations() {
+    return allNews.filter(article => article.translation_pending?.length && isThisWeekOrToday(article.published));
+}
+
+async function getBrowserTranslator(signal) {
+    if (!globalThis.Translator) return null;
+    try {
+        const languages = { sourceLanguage: 'en', targetLanguage: 'pt' };
+        if (await Translator.availability(languages) === 'unavailable') return null;
+        return await Translator.create({ ...languages, signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]) });
+    } catch (error) {
+        return null;
+    }
+}
+
+async function translateWithMyMemory(original) {
+    if (new TextEncoder().encode(original).length > 500) return '';
+    const params = new URLSearchParams({ q: original, langpair: 'en|pt-BR' });
+    const res = await fetch(`https://api.mymemory.translated.net/get?${params}`, {
+        signal: AbortSignal.timeout(5000),
+        credentials: 'omit',
+    });
+    if (!res.ok) throw new Error(`Tradução indisponível (${res.status})`);
+    const payload = await res.json();
+    const translated = payload.responseData?.translatedText || '';
+    if (Number(payload.responseStatus) !== 200 || /MYMEMORY WARNING/i.test(translated)) {
+        throw new Error('Tradução temporariamente indisponível');
+    }
+    return translated;
+}
+
+function translationKey(article, field) {
+    return JSON.stringify([article.link, field, article.originals?.[field] || article[field]]);
+}
+
+function applyLocalTranslations(articles) {
+    for (const article of articles) {
+        if (!article.translation_pending?.length) continue;
+        article.translation_pending = article.translation_pending.filter(field => {
+            const translated = localTranslations.get(translationKey(article, field));
+            if (translated) article[field] = translated;
+            return !translated;
+        });
+    }
+    return articles;
+}
+
+async function translatePendingArticles(browserTranslator) {
+    const pending = pendingTranslations();
+    pending.sort((a, b) => Number(matchesFilter(b)) - Number(matchesFilter(a)) || parseDate(b.published) - parseDate(a.published));
+    const fields = pending.flatMap(article => article.translation_pending.map(field => ({ article, field })))
+        .slice(0, MAX_FIELDS_PER_CLICK);
+    let translatedCount = 0;
+
+    for (const { article, field } of fields) {
+        if (field !== 'title' && field !== 'summary') continue;
+        const original = article.originals?.[field] || article[field];
+        try {
+            const result = browserTranslator ?
+                await browserTranslator.translate(original, { signal: AbortSignal.timeout(5000) })
+                    .catch(() => translateWithMyMemory(original)) : await translateWithMyMemory(original);
+            const translated = result.trim();
+            if (translated && normalizeSearch(translated) !== normalizeSearch(original)) {
+                localTranslations.set(translationKey(article, field), translated);
+                applyLocalTranslations([article]);
+                translatedCount++;
+            }
+        } catch (error) {
+            console.warn('Tradução pendente permanece no idioma original:', error);
+            break;
+        }
+    }
+    if (translatedCount) applyFiltersAndRender();
+    return translatedCount;
 }
 
 
@@ -130,35 +256,41 @@ function setCurrentDate() {
 /* ─── Fetch ─── */
 const IS_GITHUB_PAGES = window.location.hostname.endsWith('github.io');
 
-async function loadNews() {
+function loadNews() {
+    if (!inFlightLoad) {
+        inFlightLoad = requestNews().finally(() => { inFlightLoad = null; });
+    }
+    return inFlightLoad;
+}
+
+async function requestNews() {
     if (window.location.protocol === 'file:') {
-        await loadFromCache();
-        return;
+        return loadFromCache();
     }
 
     if (IS_GITHUB_PAGES) {
-        await loadFromCache();
-        return;
+        return loadFromCache();
     }
 
     try {
-        const res = await fetch(API_URL, { cache: 'no-store' });
+        const res = await fetch(API_URL, { cache: 'no-store', signal: AbortSignal.timeout(10000) });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        allNews = await res.json();
-        if (!allNews || allNews.length === 0) throw new Error('empty');
+        const data = await res.json();
+        if (!Array.isArray(data) || !data.length) throw new Error('empty');
+        allNews = applyLocalTranslations(data);
         loadSuccess({ fromStatic: false });
+        return true;
     } catch (err) {
         console.warn('API indisponível, carregando cache estático:', err);
-        await loadFromCache();
+        return loadFromCache();
     }
 }
 
 async function fetchStaticMeta() {
     try {
-        const res = await fetch(`./meta.json?t=${Date.now()}`, { cache: 'no-store' });
+        const res = await fetch(`./meta.json?t=${Date.now()}`, { cache: 'no-store', signal: AbortSignal.timeout(10000) });
         if (!res.ok) return null;
-        const meta = await res.json();
-        return meta && meta.generated_at ? meta.generated_at : null;
+        return await res.json();
     } catch {
         return null;
     }
@@ -167,46 +299,48 @@ async function fetchStaticMeta() {
 async function loadFromCache() {
     if (window.location.protocol !== 'file:') {
         try {
-            const [res, generatedAt] = await Promise.all([
-                fetch(`./news_cache.json?t=${Date.now()}`, { cache: 'no-store' }),
+            const [res, meta] = await Promise.all([
+                fetch(`./news_cache.json?t=${Date.now()}`, { cache: 'no-store', signal: AbortSignal.timeout(10000) }),
                 fetchStaticMeta()
             ]);
             if (res.ok) {
                 const data = await res.json();
                 if (Array.isArray(data) && data.length > 0) {
-                    allNews = data;
-                    loadSuccess({ fromStatic: true, generatedAt });
-                    return;
+                    allNews = applyLocalTranslations(data);
+                    loadSuccess({ fromStatic: true, meta });
+                    return true;
                 }
             }
         } catch { }
     }
 
-    if (typeof CACHED_NEWS !== 'undefined' && CACHED_NEWS && CACHED_NEWS.length > 0) {
-        allNews = CACHED_NEWS;
-        loadSuccess({ fromStatic: true, generatedAt: null });
-        return;
+    if (allNews.length) {
+        statusUpdateText.textContent = 'Consulta indisponível. Exibindo a última versão carregada.';
+        return false;
+    }
+
+    if (typeof CACHED_NEWS !== 'undefined' && Array.isArray(CACHED_NEWS) && CACHED_NEWS.length > 0) {
+        allNews = applyLocalTranslations(CACHED_NEWS);
+        loadSuccess({ fromStatic: true });
+        return false;
     }
 
     try {
-        const res2 = await fetch('../backend/news_cache.json', { cache: 'no-store' });
-        if (res2.ok) {
-            allNews = await res2.json();
-            loadSuccess({ fromStatic: true, generatedAt: null });
-            return;
+        const res2 = await fetch('../backend/news_cache.json', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+        const data = res2.ok ? await res2.json() : [];
+        if (Array.isArray(data) && data.length) {
+            allNews = applyLocalTranslations(data);
+            loadSuccess({ fromStatic: true });
+            return false;
         }
     } catch { }
 
-    // Último fallback: sem dados
-    allNews = SAMPLE_NEWS;
-    loadSuccess({ fromStatic: true, generatedAt: null });
-    showToast('Sem dados disponíveis no momento.', 'error');
+    lastUpdateText.textContent = 'Coleta indisponível';
+    statusUpdateText.textContent = 'Tente verificar novidades em alguns instantes.';
+    showError(todayContainer);
+    showError(weekContainer);
+    return false;
 }
-
-const SAMPLE_NEWS = [
-    { title: "Carregando notícias...", summary: "Execute o servidor Python ou aguarde a atualização automática.", category: "mundo", published: new Date().toISOString(), link: "#", image_url: "" },
-    { title: "Cache ainda não gerado", summary: "Aguarde a próxima execução automática ou execute 'python backend/build_static.py'.", category: "brasil", published: new Date().toISOString(), link: "#", image_url: "" }
-];
 
 function formatGeneratedAt(isoStr) {
     const d = parseDate(isoStr);
@@ -216,16 +350,20 @@ function formatGeneratedAt(isoStr) {
     return `${datePart} às ${timePart}`;
 }
 
-function loadSuccess({ fromStatic = false, generatedAt = null } = {}) {
+function loadSuccess({ fromStatic = false, meta = null } = {}) {
     const now = new Date();
+    const generatedAt = parseDate(meta?.generated_at);
     const updateTime = now.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+    feedMeta = meta;
 
     if (fromStatic && generatedAt) {
-        lastUpdateText.textContent = `Coleta: ${formatGeneratedAt(generatedAt)}`;
-        statusUpdateText.textContent = 'Modo estático (GitHub Pages) — atualização automática via GitHub Actions';
+        lastUpdateText.textContent = `Última coleta bem-sucedida · ${formatGeneratedAt(generatedAt)}`;
+        statusUpdateText.textContent = meta.using_previous_feed ? 'A última tentativa reaproveitou a coleta anterior.' :
+            now - generatedAt > STALE_AFTER_MS ? 'A coleta está atrasada. Exibindo a última edição disponível.' :
+                'Coleta programada a cada 15 min';
     } else if (fromStatic) {
-        lastUpdateText.textContent = 'Offline (Cache Local)';
-        statusUpdateText.textContent = 'Origem: Arquivo local.';
+        lastUpdateText.textContent = 'Horário da coleta indisponível';
+        statusUpdateText.textContent = 'Exibindo a última versão disponível.';
     } else {
         lastUpdateText.textContent = `Atualizado às ${updateTime}`;
         statusUpdateText.textContent = 'Status: Conectado e atualizando em tempo real';
@@ -244,7 +382,7 @@ function startCountdown() {
         const diff = Math.max(0, nextRefreshAt - new Date());
         const m = Math.floor(diff / 60000);
         const s = Math.floor((diff % 60000) / 1000);
-        nextUpdateText.textContent = `Próxima atualização em ${m}m ${s < 10 ? '0' : ''}${s}s`;
+        nextUpdateText.textContent = `Próxima consulta em ${m}m ${String(s).padStart(2, '0')}s`;
         if (diff === 0) clearInterval(countdownTimer);
     }, 1000);
 }
@@ -275,32 +413,41 @@ function isThisWeek(dateStr) {
 }
 
 /* ─── Filtering ─── */
-function matchesFilter(article) {
-    if (activeFilter === 'all') return true;
-    if (article.category && article.category.includes(activeFilter)) return true;
-    return false;
+function isThisWeekOrToday(dateStr) {
+    return isToday(dateStr) || isThisWeek(dateStr);
+}
+
+function matchesFilter(article, filter = activeFilter) {
+    const iran = article.iran_conflict === true;
+    const brazilImpact = Boolean(article.brazil_impacts?.length);
+    if (filter === 'all') return true;
+    if (filter === 'focus') return iran || brazilImpact;
+    if (filter === 'Iran') return iran;
+    if (filter === 'BrazilImpact') return brazilImpact;
+    if (filter === 'Guerras') return !iran && article.tags?.includes('guerra');
+    return article.category?.includes(filter);
+}
+
+function normalizeSearch(value) {
+    return value.normalize('NFC').replace(/(?<!\p{L})irã(?!\p{L})/giu, 'iran')
+        .normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
 }
 
 function matchesSearch(article) {
     if (!searchQuery) return true;
-    const haystack = `${article.title} ${article.summary} ${article.source}`.toLowerCase();
-    return haystack.includes(searchQuery);
+    const haystack = normalizeSearch([article.title, article.summary, article.source,
+        article.originals?.title, article.originals?.summary, article.brazil_impacts?.map(impact => impact.topic).join(' '),
+    ].join(' '));
+    return normalizeSearch(searchQuery).split(/\s+/).every(word => {
+        if (/^(ira|iran)$/.test(word)) return /\b(iran|iranian[oa]?s?|tehran|teera|ormuz|hormuz)\b/.test(haystack);
+        if (/^(ormuz|hormuz)$/.test(word)) return /\b(ormuz|hormuz)\b/.test(haystack);
+        if (/^(teera|tehran)$/.test(word)) return /\b(tehran|teera)\b/.test(haystack);
+        return haystack.includes(word);
+    });
 }
 
 /* ─── Contagens por categoria ─── */
-function buildFilterCounts(articles) {
-    const counts = { all: articles.length, Guerras: 0, Brasil: 0, ChinaRussia: 0 };
-    articles.forEach(a => {
-        if (!a.category) return;
-        if (a.category.includes('Guerras')) counts.Guerras++;
-        if (a.category.includes('Brasil')) counts.Brasil++;
-        if (a.category.includes('ChinaRussia')) counts.ChinaRussia++;
-    });
-    return counts;
-}
-
 function updateFilterCounts(all) {
-    const counts = buildFilterCounts(all);
     filterBtns.forEach(btn => {
         const f = btn.dataset.filter;
         let badge = btn.querySelector('.filter-count');
@@ -309,15 +456,16 @@ function updateFilterCounts(all) {
             badge.className = 'filter-count';
             btn.appendChild(badge);
         }
-        badge.textContent = counts[f] !== undefined ? counts[f] : '';
+        badge.textContent = all.filter(article => matchesFilter(article, f)).length;
     });
 }
 
 function applyFiltersAndRender() {
-    // Atualiza contagens antes de filtrar
-    updateFilterCounts(allNews);
+    const searched = allNews.filter(a => isThisWeekOrToday(a.published) && matchesSearch(a));
+    updateFilterCounts(searched);
+    radarContext.hidden = !['focus', 'BrazilImpact'].includes(activeFilter);
 
-    const matching = allNews.filter(a => matchesFilter(a) && matchesSearch(a));
+    const matching = searched.filter(a => matchesFilter(a));
     filteredToday = matching.filter(a => isToday(a.published));
     const weekArticles = matching.filter(a => isThisWeek(a.published) && !isToday(a.published));
 
@@ -423,12 +571,19 @@ function createCard(article, isHero = false) {
     });
 
     const allTags = article.tags || [];
-    const isUrgent = allTags.some(t => t === 'urgente' || t === 'urgent');
+    const publishedAt = parseDate(article.published);
+    const isRecent = publishedAt && Date.now() - publishedAt < 2 * 60 * 60 * 1000;
     const otherTags = allTags.filter(t => t !== 'urgente' && t !== 'urgent');
     const timeLabel = formatRelativeTime(article.published);
 
     const titleHtml = highlightText(article.title || 'Sem título');
     const summaryHtml = highlightText(article.summary || '');
+    const impactNotes = (article.brazil_impacts || []).slice(0, 2).map(impact => {
+        const label = impact.status === 'reported' ? 'Efeito relatado pela fonte' : 'Possível efeito no Brasil';
+        return `<li><strong>${label}</strong> · ${escapeHtml(impact.topic)}</li>`;
+    });
+    const pendingTranslation = article.translation_pending?.length ?
+        '<p class="card-note">Tradução pendente · texto original disponível</p>' : '';
 
     const imagePart = hasImage
         ? `<div class="card-image"><img src="${escapeHtml(article.image_url)}" alt="" loading="lazy" onerror="this.parentElement.remove();this.closest('.news-card').classList.remove('has-image','hero-card');"></div>`
@@ -437,13 +592,15 @@ function createCard(article, isHero = false) {
     const innerContent = `
         <div class="card-top">
             <div class="tag-list">
-                ${isUrgent ? '<span class="tag tag-urgente">Urgente</span>' : ''}
+                ${isRecent ? '<span class="tag tag-recent">Recente</span>' : ''}
                 ${otherTags.map(buildTagHtml).join('')}
             </div>
             ${timeLabel ? `<span class="time-pill">${timeLabel}</span>` : ''}
         </div>
         <h3 class="card-title">${titleHtml}</h3>
         ${summaryHtml ? `<p class="card-summary">${summaryHtml}</p>` : ''}
+        ${pendingTranslation}
+        ${impactNotes.length ? `<ul class="impact-notes">${impactNotes.join('')}</ul>` : ''}
         <div class="card-footer">
             <span class="source-name">${escapeHtml(article.source || 'Desconhecido')}</span>
             ${article.category ? `<span class="category-label">${escapeHtml(article.category)}</span>` : ''}

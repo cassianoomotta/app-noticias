@@ -6,8 +6,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Radar Global | Monitoramento de Conflitos</title>
     <meta name="description"
-        content="Acompanhe em tempo real as principais notícias mundiais sobre conflitos e relações internacionais.">
-    <link rel="stylesheet" href="style.css?v=20261202">
+        content="Acompanhe a guerra do Irã e seus possíveis efeitos no Brasil, com notícias de fontes internacionais.">
+    <link rel="stylesheet" href="style.css?v=20261203">
 
     <!-- PWA Configs e Anti-Hotlinking -->
     <meta name="referrer" content="no-referrer">
@@ -19,9 +19,9 @@
     <!-- Open Graph SEO -->
     <meta property="og:title" content="Radar Global | Monitoramento de Conflitos">
     <meta property="og:description"
-        content="Acompanhe em tempo real as principais notícias mundiais sobre conflitos e relações internacionais.">
+        content="Acompanhe a guerra do Irã e seus possíveis efeitos no Brasil, com notícias de fontes internacionais.">
     <meta property="og:image" content="icon.png">
-    <meta property="og:url" content="https://radarglobal.com/">
+    <meta property="og:url" content="https://cassianoomotta.github.io/app-noticias/">
     <meta property="og:type" content="website">
 
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -47,17 +47,20 @@
                 </div>
                 <div class="header-meta">
                     <p id="current-date" class="current-date"></p>
-                    <p id="last-update-text" class="update-time">Buscando atualizações mundiais...</p>
+                    <p id="last-update-text" class="update-time">Consultando a última coleta…</p>
                     <p id="next-update-text" class="next-update"></p>
                 </div>
             </div>
-            <p class="subtitle">Monitoramento de Conflitos e Relações Internacionais</p>
+            <p class="subtitle">Guerra do Irã e possíveis efeitos no Brasil</p>
 
             <div class="filters">
-                <button class="filter-btn active" data-filter="all">Todas</button>
-                <button class="filter-btn" data-filter="Guerras">Guerras (Oriente Médio e EUA)</button>
-                <button class="filter-btn" data-filter="Brasil">Brasil</button>
-                <button class="filter-btn" data-filter="ChinaRussia">China &amp; Rússia</button>
+                <button class="filter-btn active" data-filter="focus" aria-pressed="true">Em foco</button>
+                <button class="filter-btn" data-filter="Iran" aria-pressed="false">Guerra do Irã</button>
+                <button class="filter-btn" data-filter="BrazilImpact" aria-pressed="false">Possíveis efeitos no Brasil</button>
+                <button class="filter-btn" data-filter="all" aria-pressed="false">Todas as notícias</button>
+                <button class="filter-btn" data-filter="Guerras" aria-pressed="false">Outros conflitos</button>
+                <button class="filter-btn" data-filter="Brasil" aria-pressed="false">Brasil geral</button>
+                <button class="filter-btn" data-filter="ChinaRussia" aria-pressed="false">China &amp; Rússia</button>
 
                 <div class="search-box">
                     <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none"
@@ -65,25 +68,30 @@
                         <circle cx="11" cy="11" r="8"></circle>
                         <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
                     </svg>
-                    <input type="text" id="search-input" placeholder="Buscar por palavra...">
+                    <input type="search" id="search-input" aria-label="Buscar notícias" placeholder="Buscar notícias…">
                 </div>
             </div>
 
             <div class="status-bar">
-                <span id="status-update-text">Última atualização: buscando...</span>
+                <span id="status-update-text">Consultando o feed…</span>
                 <div class="status-controls">
-                    <button id="refresh-now-btn" class="ctrl-btn ctrl-refresh" title="Atualizar agora">
+                    <button id="refresh-now-btn" class="ctrl-btn ctrl-refresh"
+                        title="Consultar a última publicação e tentar traduzir textos pendentes">
                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                             stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                             <polyline points="23 4 23 10 17 10" />
                             <polyline points="1 20 1 14 7 14" />
                             <path d="M3.51 9a9 9 0 0 1 14.13-3.36L23 10M1 14l5.36 4.36A9 9 0 0 0 20.49 15" />
                         </svg>
-                        Atualizar agora
+                        Verificar novidades
                     </button>
-                    <span class="refresh-indicator" id="refresh-indicator">Atualização automática ativa</span>
+                    <span id="refresh-indicator" role="status">Consulta automática a cada 15 min</span>
                 </div>
             </div>
+            <p class="radar-context" id="radar-context" hidden>Indicadores para acompanhar os efeitos no país.
+                <a href="https://www.gov.br/anp/pt-br/assuntos/precos-e-defesa-da-concorrencia/precos/levantamento-de-precos-de-combustiveis-ultimas-semanas-pesquisadas">Preços de combustíveis (ANP)</a>
+                <a href="https://comexstat.mdic.gov.br/pt/geral">Comércio exterior (Comex Stat)</a>
+            </p>
         </header>
 
         <main>
@@ -135,11 +143,12 @@
         <footer class="app-footer">
             <p>Radar Global &copy; <span id="footer-year"></span> &mdash; Dados agregados de fontes internacionais via
                 RSS</p>
+            <p><a href="https://github.com/cassianoomotta/app-noticias/actions/workflows/update-news.yml">Coleta manual no GitHub (mantenedores)</a></p>
         </footer>
     </div>
 
-    <script src="data.js?v=20261202"></script>
-    <script src="app.js?v=20261202"></script>
+    <script src="data.js?v=20261203"></script>
+    <script src="app.js?v=20261203"></script>
 </body>
 
 </html>

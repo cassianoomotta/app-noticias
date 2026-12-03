@@ -263,20 +263,9 @@ header {
     display: flex;
     align-items: center;
     gap: 8px;
-    flex-wrap: nowrap;
-    /* nunca quebra linha */
-    overflow-x: auto;
-    /* scroll horizontal no mobile */
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
-    /* esconde scrollbar Firefox */
+    flex-wrap: wrap;
     padding-bottom: 4px;
     margin-bottom: 16px;
-}
-
-.filters::-webkit-scrollbar {
-    display: none;
-    /* esconde scrollbar Chrome/Safari */
 }
 
 .filter-btn {
@@ -435,23 +424,28 @@ header {
 }
 
 
-.refresh-indicator {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--accent-green);
+#refresh-indicator {
+    color: var(--text-secondary);
     font-size: 0.74rem;
     font-weight: 500;
 }
 
-.refresh-indicator::before {
-    content: '';
-    width: 6px;
-    height: 6px;
-    background: var(--accent-green);
-    border-radius: 50%;
+.radar-context {
+    margin: 12px 0 0;
+    color: var(--text-secondary);
+    font-size: 0.78rem;
+}
+
+.radar-context a,
+.app-footer a {
+    color: var(--accent-blue);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+
+.radar-context a {
     display: inline-block;
-    animation: live-pulse 3s ease-out infinite;
+    margin-inline-start: 8px;
 }
 
 /* ═══════════════════════════════════════════
@@ -692,11 +686,9 @@ main {
     letter-spacing: 0.07em;
 }
 
-.tag-urgent,
-.tag-urgente {
-    background: rgba(220, 38, 38, 0.1);
-    color: var(--accent-red);
-    border: 1px solid rgba(220, 38, 38, 0.28);
+.tag-recent {
+    background: rgba(49, 79, 182, 0.1);
+    color: var(--accent-blue);
 }
 
 .tag-war,
@@ -771,6 +763,23 @@ main {
     line-clamp: 3;
     -webkit-box-orient: vertical;
     overflow: hidden;
+}
+
+.card-note,
+.impact-notes {
+    color: var(--text-secondary);
+    font-size: 0.76rem;
+    line-height: 1.45;
+}
+
+.impact-notes {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+}
+
+.impact-notes strong {
+    color: var(--accent-blue);
 }
 
 /* ── Highlight de busca ── */
