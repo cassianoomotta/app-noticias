@@ -37,7 +37,7 @@ let filteredToday = [];
 let filteredWeek = [];
 let shownToday = INITIAL_CARDS_PER_SECTION;
 let shownWeek = INITIAL_CARDS_PER_SECTION;
-let activeFilter = 'focus';
+let activeFilter = 'all';
 let searchQuery = '';
 let nextRefreshAt = null;
 let countdownTimer = null;
@@ -419,12 +419,12 @@ function isThisWeekOrToday(dateStr) {
 
 function matchesFilter(article, filter = activeFilter) {
     const iran = article.iran_conflict === true;
-    const brazilImpact = Boolean(article.brazil_impacts?.length);
+    const brazil = article.brazil_relevant === true || Boolean(article.brazil_impacts?.length);
     if (filter === 'all') return true;
-    if (filter === 'focus') return iran || brazilImpact;
+    if (filter === 'focus') return iran || brazil;
     if (filter === 'Iran') return iran;
-    if (filter === 'BrazilImpact') return brazilImpact;
-    if (filter === 'Guerras') return !iran && article.tags?.includes('guerra');
+    if (filter === 'Brasil') return brazil;
+    if (filter === 'Guerras') return !iran;
     return article.category?.includes(filter);
 }
 
@@ -463,7 +463,7 @@ function updateFilterCounts(all) {
 function applyFiltersAndRender() {
     const searched = allNews.filter(a => isThisWeekOrToday(a.published) && matchesSearch(a));
     updateFilterCounts(searched);
-    radarContext.hidden = !['focus', 'BrazilImpact'].includes(activeFilter);
+    radarContext.hidden = !['focus', 'Brasil'].includes(activeFilter);
 
     const matching = searched.filter(a => matchesFilter(a));
     filteredToday = matching.filter(a => isToday(a.published));

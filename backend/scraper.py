@@ -50,14 +50,6 @@ FALLBACK_IMAGES = {
     "default": "https://images.unsplash.com/photo-1521295121783-8a321d551ad2?auto=format&fit=crop&w=800&q=80",
 }
 
-KEYWORDS = [
-    "israel", "gaza", "palestine", "hamas", "idf", "netanyahu",
-    "iran", "iraniano", "iraniana", "iranian", "tehran", "teera", "khamenei", "ormuz", "hormuz",
-    "usa", "u.s.", "united states", "washington", "biden", "america",
-    "brazil", "brasil", "lula", "bolsonaro", "brasilia",
-    "china", "beijing", "xi jinping", "taiwan",
-    "russia", "moscow", "putin", "ukraine", "kyiv",
-]
 IRAN_TERMS = ("iran", "iranian", "iranians", "iraniano", "iraniana", "iranianos", "iranianas",
               "tehran", "teera", "khamenei", "ormuz", "hormuz", "persian gulf", "golfo persico")
 CONFLICT_TERMS = ("guerra", "war", "ataque", "ataques", "attack", "attacks", "conflito", "conflict",
@@ -66,9 +58,39 @@ CONFLICT_TERMS = ("guerra", "war", "ataque", "ataques", "attack", "attacks", "co
                   "bombardeio", "bombing", "airstrike", "airstrikes", "military", "militar", "diplomacia")
 BRAZIL_TERMS = ("brasil", "brazil", "brasilia", "lula", "brasileiro", "brasileira", "brasileiros",
                 "brasileiras", "brazilian", "brazilians", "itamaraty")
+CONFLICT_ACTORS = (
+    *IRAN_TERMS, *BRAZIL_TERMS, "eua", "usa", "united states", "estados unidos", "pentagono", "pentagon",
+    "israel", "israeli", "israelense", "israelenses", "gaza", "palestina", "palestine", "palestinian", "hamas", "idf", "fdi",
+    "hezbollah", "libano", "lebanon", "lebanese", "yemen", "iemen", "houthi", "houthis", "red sea", "mar vermelho",
+    "russia", "russian", "russo", "russa", "russos", "russas", "ucrania", "ukraine", "ukrainian", "ucranianos", "kyiv", "kiev", "putin",
+    "china", "chinese", "taiwan", "beijing", "pequim", "nato", "otan", "siria", "syria", "sudan", "groenlandia", "greenland",
+    "paquistao", "pakistan", "afeganistao", "afghanistan", "armenia", "azerbaijao", "azerbaijan", "arabia saudita", "saudi arabia",
+)
+ARMED_CONTEXT = (
+    "guerra", "war", "conflito armado", "armed conflict", "conflito", "conflict", "cessar-fogo", "ceasefire", "trégua", "truce",
+    "bombardeio", "bombardeios", "bombing", "airstrike", "airstrikes", "ataque aereo", "ataques aereos", "air strikes",
+    "shelling", "artillery", "artilharia", "projétil", "projéteis", "projectile", "projectiles", "soldados russos", "russian soldiers",
+    "míssil", "mísseis", "missile", "missiles", "ataque com drones", "drone attack", "drone strike", "drone strikes",
+    "drones militares", "drones russos", "russian drones", "jet-powered drones", "deadly strike", "ataque mortal",
+    "reforço militar", "military buildup", "military reinforcements",
+    "exercícios militares", "military exercises", "deploy troops", "troop deployment", "envio de tropas", "enviara tropas",
+    "linha de frente", "front line", "front-line", "frontline", "battlefield", "campo de batalha", "combates", "fighting",
+    "força de estabilização", "stabilization force", "desarmamento", "desarmar", "disarmament", "disarm", "disarming",
+    "bloqueio naval", "naval blockade", "sanções", "sanctions", "peace talks", "negociações de paz",
+)
+FIGURATIVE_WARS = re.compile(
+    r"\b(?:guerra (?:comercial|de precos|tecnologica|dos chips|dos semicondutores|de semicondutores|as drogas|de palavras)|"
+    r"(?:trade|chip|semiconductor|price|turf|culture|tech) wars?|war (?:on drugs|of words))\b"
+)
+COMBAT_ACTION = re.compile(
+    r"\b(?:iran|israel|russia|ucrania|ukraine|hezbollah|houthis|eua)\s+"
+    r"(?:(?:lanca|lancou|launches|launched)\s+(?:(?:um|a|an|novo|new)\s+)?(?:ataques?|attacks?|missiles?|misseis)|"
+    r"(?:strikes?|bombs?|bombardeia|ataca)(?=\s|$))|"
+    r"\b(?:ataques? (?:russos?|israelenses?|iranianos?)|(?:russian|israeli|iranian) (?:attacks?|strikes?))\b"
+)
 IMPACT_TERMS = {
     "Petróleo e combustíveis": ("petróleo", "oil", "crude", "brent", "diesel", "gasolina", "combustível", "fuel"),
-    "Frete e rotas comerciais": ("frete", "shipping", "petroleiros", "tankers", "rota marítima", "shipping lane"),
+    "Frete e rotas comerciais": ("frete", "shipping", "petroleiros", "tankers", "rota marítima", "shipping lane", "tráfego comercial"),
     "Fertilizantes e agro": ("fertilizante", "fertilizantes", "fertilizer", "fertilizers", "ureia", "urea"),
     "Comércio e sanções": ("comércio", "trade", "exportação", "exportações", "exports", "importação", "imports", "sanções", "sanctions"),
     "Diplomacia": ("itamaraty", "diplomacia", "diplomacy", "embaixada", "embassy"),
@@ -88,14 +110,33 @@ def contains_terms(normalized: str, terms) -> bool:
     return any(re.search(r"(?<!\w)" + re.escape(normalize_text(term)) + r"(?!\w)", normalized) for term in terms)
 
 
+def editorial_passages(title: str, summary: str) -> list[str]:
+    # O começo do RSS descreve a matéria. Listas de outros links costumam vir depois.
+    lead = re.sub(r"\bu\.s\.", "EUA", summary[:650], flags=re.IGNORECASE)
+    return [normalize_text(text) for text in (title, *re.split(r"[.!?]\s+|\n", lead, maxsplit=2)[:2]) if text.strip()]
+
+
+def is_conflict_passage(text: str) -> bool:
+    if not contains_terms(text, CONFLICT_ACTORS):
+        return False
+    if contains_terms(FIGURATIVE_WARS.sub("", text), ARMED_CONTEXT) or COMBAT_ACTION.search(text):
+        return True
+    if contains_terms(text, ("hormuz", "ormuz")) and any(contains_terms(text, terms) for terms in IMPACT_TERMS.values()):
+        return True
+    return contains_terms(text, IRAN_TERMS) and contains_terms(text, (
+        "negociacoes", "negotiations", "bloqueio", "blockade", "nuclear talks", "negociacao nuclear",
+    ))
+
+
 def get_radar_focus(title: str, summary: str) -> tuple[bool, list[dict]]:
-    text = normalize_text(f"{title}\n{summary}")
-    iran_conflict = contains_terms(text, IRAN_TERMS) and contains_terms(text, CONFLICT_TERMS)
-    if not iran_conflict:
+    passages = editorial_passages(title, summary)
+    if not any(contains_terms(text, IRAN_TERMS) and is_conflict_passage(text) for text in passages):
         return False, []
 
     impacts: dict[str, str] = {}
-    for sentence in re.split(r"[.!?]\s+|\n", text):
+    for sentence in passages:
+        if not (contains_terms(sentence, (*IRAN_TERMS, *BRAZIL_TERMS)) or is_conflict_passage(sentence)):
+            continue
         for topic, terms in IMPACT_TERMS.items():
             if not contains_terms(sentence, terms):
                 continue
@@ -106,6 +147,15 @@ def get_radar_focus(title: str, summary: str) -> tuple[bool, list[dict]]:
             else:
                 impacts.setdefault(topic, "monitor")
     return True, [{"topic": topic, "status": status} for topic, status in impacts.items()]
+
+
+def radar_topics(title: str, summary: str) -> dict:
+    iran_conflict, brazil_impacts = get_radar_focus(title, summary)
+    brazil_relevant = bool(brazil_impacts) or any(
+        contains_terms(text, BRAZIL_TERMS) and is_conflict_passage(text)
+        for text in editorial_passages(title, summary)
+    )
+    return {"iran_conflict": iran_conflict, "brazil_impacts": brazil_impacts, "brazil_relevant": brazil_relevant}
 
 
 def summary_excerpt(text: str) -> str:
@@ -161,7 +211,7 @@ def fetch_og_image(url: str) -> str:
 
 
 def is_relevant(title: str, summary: str) -> bool:
-    return contains_terms(normalize_text(f"{title} {summary}"), (*KEYWORDS, *IRAN_TERMS))
+    return any(is_conflict_passage(text) for text in editorial_passages(title, summary))
 
 
 def title_hash(title: str) -> str:
@@ -545,7 +595,7 @@ def fetch_and_process_news(existing_articles: list[dict] | None = None) -> list[
         img_url = (cached or {}).get("image_url") or item["rss_image"] or og_images.get(i, "")
         combined = f"{item['raw_title']} {item['originals']['summary']} {final_title} {final_summary}"
         category, tags = get_category_and_tags(combined, item["is_recent"])
-        iran_conflict, brazil_impacts = get_radar_focus(item["raw_title"], item["originals"]["summary"])
+        topics = radar_topics(item["raw_title"], item["raw_summary"])
 
         if not img_url:
             img_url = _fallback_image_for(category)
@@ -560,8 +610,7 @@ def fetch_and_process_news(existing_articles: list[dict] | None = None) -> list[
             "category": category,
             "link": item["link"],
             "image_url": img_url,
-            "iran_conflict": iran_conflict,
-            "brazil_impacts": brazil_impacts,
+            **topics,
             "originals": item["originals"] if item["source"] not in PT_SOURCES else None,
             "translation_pending": item["translation_pending"],
         })

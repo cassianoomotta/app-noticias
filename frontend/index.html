@@ -7,7 +7,7 @@
     <title>Radar Global | Monitoramento de Conflitos</title>
     <meta name="description"
         content="Acompanhe a guerra do Irã e seus possíveis efeitos no Brasil, com notícias de fontes internacionais.">
-    <link rel="stylesheet" href="style.css?v=20261203">
+    <link rel="stylesheet" href="style.css?v=20261203-2">
 
     <!-- PWA Configs e Anti-Hotlinking -->
     <meta name="referrer" content="no-referrer">
@@ -54,12 +54,11 @@
             <p class="subtitle">Guerra do Irã e possíveis efeitos no Brasil</p>
 
             <div class="filters">
-                <button class="filter-btn active" data-filter="focus" aria-pressed="true">Em foco</button>
+                <button class="filter-btn active" data-filter="all" aria-pressed="true">Todas as notícias</button>
+                <button class="filter-btn" data-filter="focus" aria-pressed="false">Em foco</button>
                 <button class="filter-btn" data-filter="Iran" aria-pressed="false">Guerra do Irã</button>
-                <button class="filter-btn" data-filter="BrazilImpact" aria-pressed="false">Possíveis efeitos no Brasil</button>
-                <button class="filter-btn" data-filter="all" aria-pressed="false">Todas as notícias</button>
+                <button class="filter-btn" data-filter="Brasil" aria-pressed="false">Brasil</button>
                 <button class="filter-btn" data-filter="Guerras" aria-pressed="false">Outros conflitos</button>
-                <button class="filter-btn" data-filter="Brasil" aria-pressed="false">Brasil geral</button>
                 <button class="filter-btn" data-filter="ChinaRussia" aria-pressed="false">China &amp; Rússia</button>
 
                 <div class="search-box">
@@ -143,12 +142,11 @@
         <footer class="app-footer">
             <p>Radar Global &copy; <span id="footer-year"></span> &mdash; Dados agregados de fontes internacionais via
                 RSS</p>
-            <p><a href="https://github.com/cassianoomotta/app-noticias/actions/workflows/update-news.yml">Coleta manual no GitHub (mantenedores)</a></p>
         </footer>
     </div>
 
-    <script src="data.js?v=20261203"></script>
-    <script src="app.js?v=20261203"></script>
+    <script src="data.js?v=20261203-2"></script>
+    <script src="app.js?v=20261203-2"></script>
 </body>
 
 </html>

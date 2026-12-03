@@ -13,7 +13,7 @@ DATA_JS_PATH = os.path.join(FRONTEND_DIR, 'data.js')
 META_PATH = os.path.join(FRONTEND_DIR, 'meta.json')
 
 sys.path.insert(0, BASE_DIR)
-from scraper import fetch_and_process_news, get_radar_focus  # type: ignore
+from scraper import fetch_and_process_news, is_relevant, radar_topics  # type: ignore
 
 log = logging.getLogger('radar_global.build_static')
 
@@ -36,17 +36,16 @@ def build_static_files() -> int:
     articles = fetch_and_process_news(existing_articles=existing)
     attempted_at = datetime.now(timezone.utc).isoformat()
     generated_at = attempted_at if articles else None
-    using_previous_feed = not articles and bool(existing)
+    if not articles:
+        for article in existing:
+            original = article.get('originals') or article
+            title, summary = original.get('title') or '', original.get('summary') or ''
+            if is_relevant(title, summary):
+                articles.append({**article, **radar_topics(title, summary)})
 
+    using_previous_feed = generated_at is None and bool(articles)
     if using_previous_feed:
-        log.warning("Nenhum artigo coletado nesta rodada; mantendo cache anterior.")
-        articles = existing
-        for article in articles:
-            if 'iran_conflict' not in article:
-                original = article.get('originals') or article
-                article['iran_conflict'], article['brazil_impacts'] = get_radar_focus(
-                    original.get('title') or '', original.get('summary') or '',
-                )
+        log.warning("Nenhum artigo relevante coletado nesta rodada; mantendo artigos elegíveis do cache anterior.")
         try:
             with open(META_PATH, 'r', encoding='utf-8') as f:
                 generated_at = (json.load(f) or {}).get('generated_at')

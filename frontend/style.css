@@ -436,8 +436,7 @@ header {
     font-size: 0.78rem;
 }
 
-.radar-context a,
-.app-footer a {
+.radar-context a {
     color: var(--accent-blue);
     text-decoration: underline;
     text-underline-offset: 2px;

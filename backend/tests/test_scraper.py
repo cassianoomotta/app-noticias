@@ -53,8 +53,22 @@ class TestIsRelevant:
     def test_case_insensitive(self):
         assert is_relevant("ISRAEL strikes", "") is True
 
-    def test_brasil_keyword(self):
-        assert is_relevant("Brazil economy", "") is True
+    def test_exclui_mencoes_geograficas_sem_vinculo_com_conflito(self):
+        assert not is_relevant("Brazil economy", "")
+        assert not is_relevant("Brasil e EUA discutem restrições a ultraprocessados nas escolas", "")
+        assert not is_relevant("Praia no Irã ganha cor vermelha", "Fenômeno geológico.")
+        assert not is_relevant("China e EUA intensificam guerra comercial dos chips", "")
+        assert not is_relevant("A China amplia o uso de drones agrícolas", "")
+        assert not is_relevant("EUA remarcam execução por massacre em base militar", "")
+
+    def test_inclui_vinculos_diplomaticos_e_economicos_com_conflitos(self):
+        assert is_relevant("Itamaraty pede cessar-fogo na guerra do Irã", "")
+        assert is_relevant("Bloqueio de Ormuz pode encarecer o diesel no Brasil", "")
+        assert is_relevant("O custo de seguros subiu", "O frete no Estreito de Ormuz dobrou.")
+        assert is_relevant("O Pentágono discute reforço militar na Groenlândia", "")
+        assert is_relevant("Líbano pressiona pelo desarmamento do Hezbollah", "")
+        assert is_relevant("U.S. stabilization force will send troops to Gaza", "")
+        assert is_relevant("Fighting in Hormuz intensifies", "")
 
 
 # ── title_hash ────────────────────────────────────────────────────────────────
@@ -216,8 +230,8 @@ class TestTranslationAndCache:
         )
         rss_pt = (
             b"<rss><channel><item>"
-            b"<title>Brasil anuncia acordo</title>"
-            b"<description>Acordo internacional em Bras\xc3\xadlia</description>"
+            b"<title>Brasil pede cessar-fogo na guerra do Ir\xc3\xa3</title>"
+            b"<description>Itamaraty defende negocia\xc3\xa7\xc3\xb5es</description>"
             b"<link>https://example.com/pt-article</link>"
             b"<pubDate>Wed, 02 Dec 2026 12:00:00 +0000</pubDate>"
             b"</item></channel></rss>"
@@ -248,6 +262,7 @@ class TestTranslationAndCache:
         assert by_link["https://example.com/cached-article"]["title"] == "Israel e Gaza retomam conversas de cessar-fogo"
         assert by_link["https://example.com/cached-article"]["image_url"] == "https://example.com/img.jpg"
         assert by_link["https://example.com/pt-article"]["category"] == "Brasil"
+        assert by_link["https://example.com/pt-article"]["brazil_relevant"] is True
 
 
 def test_build_preserva_horario_da_coleta_quando_reaproveita_cache(monkeypatch, tmp_path):
@@ -257,7 +272,10 @@ def test_build_preserva_horario_da_coleta_quando_reaproveita_cache(monkeypatch, 
     cache = tmp_path / "news_cache.json"
     data_js = tmp_path / "data.js"
     meta = tmp_path / "meta.json"
-    cache.write_text('[{"title": "Cessar-fogo no Irã", "link": "https://example.com/iran"}]', encoding="utf-8")
+    cache.write_text(json.dumps([
+        {"title": "Cessar-fogo no Irã", "link": "https://example.com/iran"},
+        {"title": "Brasil e EUA discutem ultraprocessados", "link": "https://example.com/schools"},
+    ]), encoding="utf-8")
     meta.write_text('{"generated_at": "2026-12-03T12:00:00+00:00"}', encoding="utf-8")
     monkeypatch.setattr(build_static, "NEWS_CACHE_PATH", cache)
     monkeypatch.setattr(build_static, "DATA_JS_PATH", data_js)
@@ -268,3 +286,4 @@ def test_build_preserva_horario_da_coleta_quando_reaproveita_cache(monkeypatch, 
     published = json.loads(meta.read_text(encoding="utf-8"))
     assert published["generated_at"] == "2026-12-03T12:00:00+00:00"
     assert published["using_previous_feed"] is True
+    assert [article["link"] for article in json.loads(cache.read_text(encoding="utf-8"))] == ["https://example.com/iran"]
