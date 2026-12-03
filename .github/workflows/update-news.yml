@@ -48,6 +48,9 @@ jobs:
         with:
           python-version: '3.11'
           cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            .github/workflows/update-news.yml
 
       - name: Install dependencies
         run: pip install -r requirements.txt
@@ -67,6 +70,8 @@ jobs:
         env:
           MODEL_CACHED: ${{ steps.translation-model.outputs.cache-hit }}
         run: |
+          # Instala o PyTorch a partir do índice oficial de wheels para CPU.
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.11.0
           python -m pip install argostranslate==1.11.0
           if [ "$MODEL_CACHED" != 'true' ]; then
             curl --fail --location --retry 2 --max-time 90 \
