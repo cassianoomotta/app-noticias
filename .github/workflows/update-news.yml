@@ -56,17 +56,20 @@ jobs:
 
       - name: Update gh-pages cache snapshot (keeps 60-day schedule active)
         run: |
-          TMP_DIR=$(mktemp -d)
-          cp -r frontend/. "$TMP_DIR/"
-          git checkout --orphan gh-pages-snapshot
-          git rm -rf . >/dev/null 2>&1 || true
-          cp -r "$TMP_DIR"/. .
-          touch .nojekyll
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git commit -m "chore: update static news cache [skip ci]"
-          git push --force origin gh-pages-snapshot:gh-pages
+          snapshot_dir=$(mktemp -d)
+          mkdir "$snapshot_dir/site"
+          cp -r frontend/. "$snapshot_dir/site/"
+          touch "$snapshot_dir/site/.nojekyll"
+
+          # Build the snapshot with a separate index so the Pages upload can still read frontend/.
+          git_dir=$(git rev-parse --absolute-git-dir)
+          export GIT_INDEX_FILE="$snapshot_dir/index"
+          git -C "$snapshot_dir/site" --git-dir="$git_dir" --work-tree=. add -A
+          snapshot_tree=$(git write-tree)
+          snapshot_commit=$(git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit-tree "$snapshot_tree" -m "chore: update static news cache [skip ci]")
+          git push --force origin "$snapshot_commit:refs/heads/gh-pages"
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
